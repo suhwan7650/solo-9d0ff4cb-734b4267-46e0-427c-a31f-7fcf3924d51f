@@ -1,0 +1,36 @@
+services:
+  archive-api:
+    build: .
+    image: cross-volume-archive:latest
+    container_name: cross-volume-archive
+    ports:
+      - "8000:8000"
+    environment:
+      # 数据目录（SQLite + 磁带文件）落在命名卷，容器重建后进度仍在
+      ARCHIVE_DATA_DIR: /data
+      # 256 KiB 逻辑分片：演示时几百 KB 的文件就会跨多卷
+      ARCHIVE_CHUNK_SIZE: "262144"
+    volumes:
+      - archive-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  # 可选：docker compose --profile test run --rm selftest
+  # 对已启动的 archive-api 跑端到端场景（不含进程重启；重启持久化由
+  # scripts/selftest.py 的默认 spawn 模式覆盖）。
+  selftest:
+    image: cross-volume-archive:latest
+    build: .
+    profiles: ["test"]
+    depends_on:
+      archive-api:
+        condition: service_healthy
+    command: ["python", "-I", "scripts/selftest.py", "--base-url", "http://archive-api:8000"]
+
+volumes:
+  archive-data:

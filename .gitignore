@@ -1,0 +1,24 @@
+# Python
+.venv/
+venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 运行时数据（SQLite + 模拟磁带文件）
+/data/
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# 自测产物
+scripts/selftest-manifest.json
+/tmp/
+
+# 编辑器
+.DS_Store
+.idea/
+.vscode/
