@@ -9,7 +9,7 @@
 # 脚本会自动读取服务的 ARCHIVE_CHUNK_SIZE，按分片大小构造场景：
 #   文件 24C+C/2；A 卷 12C 并在 7C+C/2 处设故障（残片 C/2）；
 #   B 卷 8C 写满后归档暂停；补 C 卷 16C 后凭原号原文件续写完成；
-#   最后下载并比对 SHA-256。
+#   最后下载并比对 SHA-256。归档未填批号，全程归默认批。
 set -euo pipefail
 
 BASE="${1:-http://localhost:8000}"
@@ -62,8 +62,20 @@ curl -sS -X POST "$BASE/archives" \
   -F "archive_no=$NO" \
   -F "file=@$WORK/demo.bin;filename=cross-volume-demo.bin" | pretty
 
-say "当前各卷统计（A 应 failed 且占用=故障点；B 应 full 且写满）"
+say "当前各卷统计（A 应 failed 且占用=故障点；B 应 full 且写满；均归默认批）"
 curl -sS "$BASE/volumes" | pretty
+
+say "演示批号：A 批与 B 批抢一块 1C 共用空带（X 批先到则整卷归 X）"
+curl -sS -X POST "$BASE/volumes" -H 'Content-Type: application/json' \
+  -d "{\"name\":\"DEMO-BATCH-SHARED-$RUN\",\"capacity_bytes\":$C}" | pretty
+curl -sS -X POST "$BASE/archives" \
+  -F "archive_no=DEMO-BATCH-X-$RUN" -F "batch_no=BATCH-X-$RUN" \
+  -F "file=@$WORK/demo.bin;filename=x.bin" \
+  | "$PY" -c 'import sys,json; d=json.load(sys.stdin); a=d["archive"]; print("X:", d["outcome"], a["status"], "batch=", a["batch_no"], "written=", d["written_segments"])'
+curl -sS -X POST "$BASE/archives" \
+  -F "archive_no=DEMO-BATCH-Y-$RUN" -F "batch_no=BATCH-Y-$RUN" \
+  -F "file=@$WORK/demo.bin;filename=y.bin" \
+  | "$PY" -c 'import sys,json; d=json.load(sys.stdin); a=d["archive"]; print("Y:", d["outcome"], a["status"], "batch=", a["batch_no"], "reason=", d["pause_reason"])'
 
 say "补入空带 C（容量 16C=$((16*C))）"
 RESP="$(curl -sS -X POST "$BASE/volumes" -H 'Content-Type: application/json' \
@@ -71,10 +83,16 @@ RESP="$(curl -sS -X POST "$BASE/volumes" -H 'Content-Type: application/json' \
 echo "$RESP" | pretty
 CVID="$(echo "$RESP" | volume_id)"
 
-say "用同一归档号、同一文件重新上传 → 复用已验片段并续写完成"
+say "用同一归档号、同一文件重新上传 → 复用已验片段并续写完成（沿用原批）"
 curl -sS -X POST "$BASE/archives" \
   -F "archive_no=$NO" \
   -F "file=@$WORK/demo.bin;filename=cross-volume-demo.bin" | pretty
+
+say "用同一归档号但显式改批 → 应 409 BATCH_MISMATCH"
+curl -sS -o /tmp/demo-batch.json -w 'HTTP %{http_code}\n' -X POST "$BASE/archives" \
+  -F "archive_no=$NO" -F "batch_no=OTHER-BATCH-$RUN" \
+  -F "file=@$WORK/demo.bin;filename=cross-volume-demo.bin"
+cat /tmp/demo-batch.json | pretty; rm -f /tmp/demo-batch.json
 
 say "再次同号同内容重试 → 应返回 idempotent_retry 原记录"
 curl -sS -X POST "$BASE/archives" \

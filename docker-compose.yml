@@ -10,6 +10,8 @@ services:
       ARCHIVE_DATA_DIR: /data
       # 256 KiB 逻辑分片：演示时几百 KB 的文件就会跨多卷
       ARCHIVE_CHUNK_SIZE: "262144"
+      # 默认交接批号：未填批号的新档/旧档、已有字节但无归属的旧卷都归此批
+      ARCHIVE_DEFAULT_BATCH: "DEFAULT"
     volumes:
       - archive-data:/data
     restart: unless-stopped
@@ -23,6 +25,8 @@ services:
   # 可选：docker compose --profile test run --rm selftest
   # 对已启动的 archive-api 跑端到端场景（不含进程重启；重启持久化由
   # scripts/selftest.py 的默认 spawn 模式覆盖）。
+  # 交接批专项可在容器内执行:
+  #   docker compose run --rm --entrypoint python selftest -I scripts/batch_selftest.py
   selftest:
     image: cross-volume-archive:latest
     build: .

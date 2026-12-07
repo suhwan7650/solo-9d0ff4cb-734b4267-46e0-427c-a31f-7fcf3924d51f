@@ -24,6 +24,7 @@ from .errors import APIError
 from .schemas import FaultRequest, VolumeCreate
 
 ARCHIVE_NO_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+BATCH_NO_RE = ARCHIVE_NO_RE
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -39,7 +40,9 @@ app = FastAPI(
     description=(
         "以有容量上限的本地只追加文件模拟磁带卷，实现跨卷归档、定点故障、"
         "故障残片占容、无卷暂停、补带后续写、已验片段复用、同号幂等/冲突拒绝、"
-        "按序还原与整份 SHA-256 校验。交互演示见 /docs。"
+        "按序还原与整份 SHA-256 校验。不同交接批按整卷分别交接：新档可选填批号，"
+        "旧档/未填新档归默认批，续写沿用原批，本批可写卷放不下时领取共用空带，"
+        "卷上只要有字节就归实际写入的批。交互演示见 /docs。"
     ),
     version="1.0.0",
     lifespan=lifespan,
@@ -100,6 +103,7 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "time": db.now_iso(),
         "chunk_size": settings.chunk_size,
+        "default_batch": settings.default_batch,
         "volumes": {"total": vol_total, "failed": vol_failed},
         "archives": {"total": arc_total, "completed": arc_done},
     }
@@ -143,10 +147,17 @@ def set_volume_fault(volume_id: str, body: FaultRequest) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 
 @app.post("/archives", tags=["archives"],
-          summary="上传/续写归档（multipart：archive_no 与 file；同号同文件可续写或幂等重试）")
+          summary="上传/续写归档（multipart：archive_no、file、可选 batch_no）")
 async def upload_archive(
     archive_no: str = Form(..., description="归档号，同一逻辑文件的唯一标识"),
     file: UploadFile = File(..., description="归档正文，可大于单卷容量"),
+    batch_no: str | None = Form(
+        None,
+        description=(
+            "交接批号（可选）。新档填写则归该批，未填写归默认批；"
+            "续写沿用归档原批，显式填写不同批号会被 409 拒绝"
+        ),
+    ),
 ) -> dict[str, Any]:
     archive_no = (archive_no or "").strip()
     if not ARCHIVE_NO_RE.match(archive_no):
@@ -155,9 +166,16 @@ async def upload_archive(
             "INVALID_ARCHIVE_NO",
             "归档号只允许字母、数字及 . _ : -，长度 1..128",
         )
+    batch = (batch_no or "").strip() or None
+    if batch is not None and not BATCH_NO_RE.match(batch):
+        raise APIError(
+            400,
+            "INVALID_BATCH_NO",
+            "批号只允许字母、数字及 . _ : -，长度 1..128",
+        )
     filename = _sanitize_filename(file.filename)
     data = await file.read()
-    return archive_service.ingest_upload(archive_no, filename, data)
+    return archive_service.ingest_upload(archive_no, filename, data, batch)
 
 
 @app.get("/archives", tags=["archives"], summary="列出全部归档记录")

@@ -8,6 +8,12 @@
   status='complete' 表示完整写入且片段摘要已核对，可在续写时复用；
   status='partial' 是故障时留下的残片，占容量但不参与还原。
 
+批次归属：
+- volumes.batch_no 是卷的归属批号；NULL 表示尚未被任何批占用的共用空带。
+  一卷一旦写入过字节，其归属批号就不再改变；空卷的预留会在服务重启时释放。
+- archives.batch_no 是该归档所属的交接批；续写必须沿用原批。
+  旧库升级时，已有字节的旧卷和全部旧归档都补记为默认批（ARCHIVE_DEFAULT_BATCH）。
+
 服务重启后 SQLite 与磁带文件都在 ARCHIVE_DATA_DIR 中，状态自然延续。
 """
 
@@ -28,6 +34,7 @@ CREATE TABLE IF NOT EXISTS volumes (
     capacity_bytes    INTEGER NOT NULL CHECK (capacity_bytes > 0),
     rel_path          TEXT NOT NULL,
     status            TEXT NOT NULL DEFAULT 'active',   -- active | failed
+    batch_no          TEXT,                             -- 归属批号；NULL=共用空带
     fault_at_offset   INTEGER,                          -- 卷文件内绝对偏移
     fault_triggered   INTEGER NOT NULL DEFAULT 0,
     fault_message     TEXT,
@@ -44,6 +51,7 @@ CREATE TABLE IF NOT EXISTS archives (
     size_bytes        INTEGER NOT NULL,
     sha256            TEXT NOT NULL,
     chunk_size        INTEGER NOT NULL,
+    batch_no          TEXT NOT NULL,                    -- 所属交接批（续写必须沿用）
     status            TEXT NOT NULL,                    -- paused | completed
     verified_seq      INTEGER NOT NULL DEFAULT 0,       -- 已连续完整验证的 chunk 数
     reused_segments   INTEGER NOT NULL DEFAULT 0,       -- 最近一次请求复用的片段数
@@ -77,6 +85,72 @@ CREATE INDEX IF NOT EXISTS idx_archives_status
 """
 
 
+def _ensure_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    """给已有旧库补列（SQLite 没有 ADD COLUMN IF NOT EXISTS）。"""
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    for name, decl in columns.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """升级旧库并完成批次归属的启动修正。
+
+    1. 旧 volumes 表补 batch_no；旧 archives 表补 batch_no。
+    2. 升级时“已有字节的旧卷 + 全部旧归档”归默认批；空旧卷保持无归属，
+       仍是可给任意批使用的共用空带。
+    3. 重启修正：volumes 表里登记为某批、但磁带文件仍为 0 字节的可写空卷
+       （进程在预留后、写入前退出），释放为无归属空带，可再给其他批使用。
+       只要卷上已留有字节，无论该批的分片是否已登记，归属都保留。
+    """
+    _ensure_columns(conn, "volumes", {"batch_no": "TEXT"})
+    _ensure_columns(conn, "archives", {"batch_no": "TEXT"})
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_volumes_batch ON volumes (batch_no)"
+    )
+
+    default_batch = settings.default_batch
+
+    # 旧归档补默认批（新库此时还没有归档行，语句自然不命中）。
+    conn.execute(
+        "UPDATE archives SET batch_no = ? WHERE batch_no IS NULL", (default_batch,)
+    )
+
+    # 升级时已有字节的旧卷归默认批；空卷保持 NULL（共用空带）。
+    rows = conn.execute(
+        "SELECT id, rel_path, batch_no FROM volumes WHERE batch_no IS NULL"
+    ).fetchall()
+    for row in rows:
+        path = tape_path(row["rel_path"])
+        try:
+            used = path.stat().st_size
+        except FileNotFoundError:
+            used = 0
+        if used > 0:
+            conn.execute(
+                "UPDATE volumes SET batch_no = ? WHERE id = ?",
+                (default_batch, row["id"]),
+            )
+
+    # 重启释放“有预留归属、但一个字节都没写过的可写空带”。
+    reserved = conn.execute(
+        """
+        SELECT id, rel_path, batch_no FROM volumes
+         WHERE batch_no IS NOT NULL AND status = 'active' AND fault_triggered = 0
+        """
+    ).fetchall()
+    for row in reserved:
+        path = tape_path(row["rel_path"])
+        try:
+            used = path.stat().st_size
+        except FileNotFoundError:
+            used = 0
+        if used == 0:
+            conn.execute(
+                "UPDATE volumes SET batch_no = NULL WHERE id = ?", (row["id"],)
+            )
+
+
 def now_iso() -> str:
     """UTC 秒级 ISO 时间戳。"""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -89,6 +163,7 @@ def init_db() -> None:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(SCHEMA)
+        migrate(conn)
         conn.commit()
 
 

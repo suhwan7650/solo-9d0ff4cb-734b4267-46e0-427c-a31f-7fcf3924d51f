@@ -6,6 +6,12 @@
 **凭原归档号 + 原文件续写**（服务重启也不丢进度）、复用已验完整片段、同号幂等与
 换内容拒绝，下载时从各卷按序还原并校验整份 SHA-256。
 
+**交接批（batch）**：不同交接批的归档按整卷分别交接。上传时可填批号；旧档、
+已有字节的旧卷、未填批号的新档归默认批；续写沿用原批，显式改批一律拒绝；
+本批卷放得下当前分片时优先用本批卷，放不下再领取共用空带；同一块空带只会
+留下一个批的字节；卷上只要留有字节，就归实际写入的批（即使分片尚未登记）。
+详见第 3.6 节。
+
 交互文档启动后访问 **<http://localhost:8000/docs>**（Swagger UI）即可演示全部接口。
 
 ---
@@ -60,11 +66,13 @@ export ARCHIVE_CHUNK_SIZE=1048576       # 默认 1 MiB；自测脚本会用 8192
 
 - **`volumes`（磁带卷）**：`id`、`name`（唯一标签）、`capacity_bytes`（硬容量）、
   `rel_path`（磁带文件相对路径）、`status`（`active`/`failed`）、
+  `batch_no`（**归属批号**；本表新增，NULL 表示尚未被任何批占用的共用空带）、
   `fault_at_offset`（预设故障绝对偏移）、`fault_triggered`、
   `write_count`（写盘次数）、`append_bytes`（累计追加字节）、
   `continued_bytes`（**续写请求**中追加的字节数）。
 - **`archives`（归档号记录）**：`archive_no` 主键、原始文件名、`size_bytes`、
   整份 `sha256`、首次归档时确定的 `chunk_size`（重启后改配置也沿用）、
+  `batch_no`（**所属交接批**；本表新增）、
   `status`（`paused`/`completed`）、`verified_seq`（已连续完整验证的分片数）。
 - **`segments`（分片落盘明细）**：每个逻辑 chunk 每次落盘尝试一行，含
   `archive_no + seq + attempt`、`volume_id`、卷内 `offset_in_volume`、
@@ -124,9 +132,40 @@ export ARCHIVE_CHUNK_SIZE=1048576       # 默认 1 MiB；自测脚本会用 8192
 | `used_bytes` | 磁带文件 `stat` 的真实大小（含故障残片、含未用满的尾部），即“实际占用” |
 | `capacity_bytes` / `free_bytes` | 设定容量 / `max(0, 容量-实际占用)` |
 | `state` | `failed`（故障只读）→ `full`（实际占用≥容量）→ `writable` |
+| `batch_no` | 卷的归属批号；`null` 表示尚未被占用的共用空带 |
 | `write_count` | 对该卷发起的 append 写盘次数（每个完整片段 1 次；触发故障的残片写也算 1 次） |
 | `append_bytes` | 该卷累计持久化字节（正常片段全长 + 故障残片长度） |
 | `continued_bytes` | 上述字节中，发生在“续写请求”（对已存在 paused 归档的再次上传）里的部分 |
+
+### 3.6 交接批（batch）语义
+
+- **归档归批**：`POST /archives` 的 multipart 可带可选字段 `batch_no`。
+  - 新归档填了批号 → 归该批；
+  - 未填批号的新归档、升级前已有的旧归档 → 归**默认批**
+    （环境变量 `ARCHIVE_DEFAULT_BATCH`，缺省 `DEFAULT`，`/health` 可见）；
+  - 续写（对已存在且 paused 的归档再次上传）**一律沿用归档记录的原批**，
+    显式填入不同批号 → **409 `BATCH_MISMATCH`**。已完成归档的幂等重试同样
+    检查批号。
+- **卷归批**：新建的卷 `batch_no` 为 `null`（共用空带）。某批领取空带后，
+  卷归属该批并贯穿整卷生命周期（卷上只会写这一批的归档字节）。
+- **选卷顺序**（`tape.pick_chunk_volume`）：
+  1. 本批已有归属、可写且**放得下当前分片**的卷，按建卷顺序优先；
+  2. 否则领取一块共用空带（只在同一 SQLite `BEGIN IMMEDIATE` 事务里
+     置归属，两批不会同时选中同一块空带）；
+  3. 本批没有可用卷、也没有共用空带 → 归档暂停
+     （`pause_reason=no_writable_volume`），补带后按原号原文件续写。
+- **两批抢同一空带**：先完成领取事务的批获得整块卷的归属并写入；另一批
+  看不到这块卷，其归档暂停等待新空带。卷上不会混入两批的字节；即便两个
+  请求同时到达，SQLite 单写者事务也只会让一个批领到。
+- **首写中断**：领取归属在写入之前/同事务落库。若进程在“刚写出一部分字节、
+  分片记录尚未登记”时中断，卷上已有字节 → 重启后仍归实际写入的批，
+  分片可凭原批续写重试。只有**一个字节都没写过**的预留空带会在重启时
+  由 `db.migrate` 释放回共用池，可再给其他批使用。
+- **旧库升级**：启动时自动补列并迁移——已有字节的旧卷与全部旧归档归默认批；
+  空的旧卷保持无归属，仍可被任意批领取。
+- **查询**：`GET /volumes`、`GET /volumes/{id}` 的 `batch_no` 显示卷归属；
+  归档接口返回的 `archive.batch_no` 显示归档归属；`GET /archives/{no}` 的
+  分片明细可用 `volume_id` 对应到卷归属。
 
 ## 4. API 一览（完整 schema 见 `/docs` 或 `/openapi.json`）
 
@@ -138,7 +177,7 @@ export ARCHIVE_CHUNK_SIZE=1048576       # 默认 1 MiB；自测脚本会用 8192
 | GET | `/volumes` | 各卷占用/写盘次数/续写字节/状态 |
 | GET | `/volumes/{id}` | 单卷统计 |
 | POST | `/volumes/{id}/fault` | 设置定点故障：`{fail_at_offset}` |
-| POST | `/archives` | `multipart/form-data`：`archive_no` + `file`（首传/续写/幂等重试同一入口） |
+| POST | `/archives` | `multipart/form-data`：`archive_no` + `file` + 可选 `batch_no`（首传/续写/幂等重试同一入口） |
 | GET | `/archives` | 归档列表 |
 | GET | `/archives/{no}` | 归档记录 + 全部分片明细（含每次 attempt） |
 | GET | `/archives/{no}/download` | 按序还原，整份摘要正确才返回 |
@@ -157,6 +196,11 @@ curl -s -X POST $B/volumes -H 'Content-Type: application/json' \
 # 上传一个 6MiB 左右的文件并指定归档号（场景：A 故障留残片、B 写满后暂停）
 curl -s -X POST $B/archives \
   -F 'archive_no=ARC-001' -F 'file=@big.bin;filename=big.bin'
+
+# 也可以指定交接批号；续写时显式改批会被 409 BATCH_MISMATCH 拒绝
+curl -s -X POST $B/archives \
+  -F 'archive_no=ARC-002' -F 'batch_no=BATCH-2026-12' \
+  -F 'file=@big.bin;filename=big.bin'
 
 # 查看暂停进度与各卷指标
 curl -s $B/archives/ARC-001
@@ -199,6 +243,12 @@ python3 scripts/selftest.py --base-url http://127.0.0.1:8000 \
 python3 scripts/selftest.py --base-url http://127.0.0.1:8000 \
     --verify-manifest /tmp/selftest-manifest.json
 
+# 交接批专项端到端自测（启动临时服务，覆盖归属/优先/抢卷/首写中断/旧库迁移）：
+.venv/bin/python scripts/batch_selftest.py
+
+# 交接批快速纯逻辑测试（不起服务，直接调用磁带与迁移代码）：
+.venv/bin/python scripts/logic_test.py
+
 # curl 演示脚本（对任意运行中的服务）：
 bash scripts/demo.sh http://127.0.0.1:8000
 ```
@@ -209,7 +259,7 @@ bash scripts/demo.sh http://127.0.0.1:8000
 （fastapi 0.115.6 / uvicorn 0.34.0 / python-multipart 0.0.20 / pydantic 2.x）
 真实启动 uvicorn 完成核对：
 
-- **`scripts/selftest.py` spawn 模式：78 项断言全部通过，退出码 0**。
+- **`scripts/selftest.py` spawn 模式：79 项断言全部通过，退出码 0**。
   其中关键实测数字（`ARCHIVE_CHUNK_SIZE=8192`，文件 200704 字节 = 24C+ C/2）：
   - A 卷容量 98304（12C），故障点 61440（7C+C/2，落在 seq=7 分片内部）：
     实际占用 `used_bytes=61440`（磁带文件大小逐字节等于 `原文件[:61440]`，
@@ -230,13 +280,37 @@ bash scripts/demo.sh http://127.0.0.1:8000
     `content-disposition: attachment; filename="cross-volume-demo.bin"`；
   - 篡改 C 卷上另一归档的 1 个磁带字节后，其下载返回 500
     `DIGEST_MISMATCH`；原归档下载仍逐字节正确（隔离与按序还原正确）；
-  - `/docs` 返回 Swagger UI，`/openapi.json` 含全部路由。
-- **客户端模式（模拟 Compose 的 256 KiB 分片，文件 6,422,528 字节）：68 项断言全过**；
-  随后重启服务并执行 `--verify-manifest`：**21 项持久化/下载核验全部通过**
+  - `/docs` 返回 Swagger UI，`/openapi.json` 含全部路由；卷 `batch_no`
+    为 `DEFAULT`（未填批号）。
+- **`scripts/batch_selftest.py`（交接批专项）：56 项断言全部通过，退出码 0**，覆盖：
+  - 未填批号的新档归 `DEFAULT`；`/health` 暴露 `default_batch`；
+  - 本批已有卷放得下时优先用它，放不下时领取共用空带；`GET /volumes` 与
+    `GET /volumes/{id}` 显示 `batch_no`；
+  - 显式批上传、2C 卷放不下 3C+100 → 暂停；不填批号续写沿用原批并完成；
+    暂停归档显式改批 → 409 `BATCH_MISMATCH` 且未追加字节；
+  - 两批顺序抢一块 2C 空带：先到者整卷归己（磁带文件逐字节等于其数据），
+    后到者 `paused/no_writable_volume`；补带后完成，先到者卷不受影响；
+  - 直接并发调用 `pick_chunk_volume`（Barrier 同步）：只有一批领到空带，
+    归属与得主一致；
+  - **首写中断实测**：上传线程写入首个分片后立刻 `SIGKILL` uvicorn，
+    再手动删除该归档已登记分片（模拟分片尚未登记）；重启后卷仍归该批、
+    字节保留，原号原文件再次上传可继续；另建的“预留归属但 0 字节”空带
+    重启后释放为 `batch_no=null`，并被另一批成功领取；
+  - 旧库升级：已有字节的旧卷、旧归档归 `DEFAULT`，空旧卷保持共用；旧档显式
+    改批 → 409，不填批号重试沿用默认批；升级后新档未填批号也归默认批，
+    且优先用本批旧卷。
+- **`scripts/logic_test.py`：17 项断言全部通过**（纯逻辑、不起服务）：
+  优先选本批卷、本批满后领共用带、跨批直接写卷被拒、0 字节预留重启释放、
+  有字节卷保留归属、三线程并发领取只有一个得主、旧库补列迁移正确。
+  连续 3 次运行结果一致。
+- **客户端模式（模拟 Compose 的 256 KiB 分片，文件 6,422,528 字节）：79 项断言全过**；
+  随后真实重启服务（确认日志为 `Application startup complete`、无端口冲突）并
+  执行 `--verify-manifest`：**21 项持久化/下载核验全部通过**
   （三卷 used/write_count/continued/state 与 manifest 完全一致，重启后下载 SHA-256 正确）。
 - **`scripts/demo.sh` 对 256 KiB 分片服务实跑退出码 0**：暂停 → 补带续写 →
-  幂等 `idempotent_retry` → 换内容 HTTP 409 → 下载 SHA-256 与原文件一致
-  （`b44f0979…f1a314a`）。
+  幂等 `idempotent_retry` → 改批 409 `BATCH_MISMATCH` → 换内容 HTTP 409 →
+  下载 SHA-256 与原文件一致；示例中 X 批先占到 1C 共用空带后暂停，Y 批
+  `no_writable_volume` 暂停，空带最终 `batch_no=BATCH-X`。
 - `docker-compose.yml` 通过 YAML 解析与结构检查（服务 `archive-api` +
   profile `test` 的 `selftest`，命名卷 `archive-data`，含 healthcheck）；
   全部 Python 文件通过 `compileall`。
@@ -246,6 +320,9 @@ bash scripts/demo.sh http://127.0.0.1:8000
 ### 已实现
 
 - FastAPI 应用 + 自动 `/docs`、`/openapi.json`、`/health`；SQLite 三表持久化。
+- 交接批：归档与卷的 `batch_no` 归属、可选上传批号、默认批、续写沿用原批、
+  显式改批 409、本批卷优先/共用空带领取、SQLite 事务级抢卷互斥、
+  首写中断后按实际字节归属、重启释放 0 字节预留、旧库自动迁移补列。
 - 有容量上限的本地只追加磁带文件（`ab` + fsync + 写后读回校验），按建卷顺序跨卷。
 - 定点故障（创建卷时或事后设置）、跨偏移写入时的残片持久化、卷永久只读、
   残片占容与写盘计数。
@@ -253,13 +330,15 @@ bash scripts/demo.sh http://127.0.0.1:8000
   重启后凭 SQLite + 磁带文件恢复全部进度。
 - 连续已验完整片段的摘要级复用；同号同内容完成重试返回原记录；同号换内容 409。
 - 下载按 seq 跨卷按序还原，逐片 + 整份 SHA-256/大小校验通过才返回。
-- 卷维度 `used_bytes`（文件实占）、`write_count`、`continued_bytes` 等统计。
+- 卷维度 `used_bytes`（文件实占）、`write_count`、`continued_bytes`、`batch_no` 等统计。
 - 可启动的 `Dockerfile` + `docker-compose.yml`（含健康检查、数据命名卷、
-  可选 `selftest` profile），以及 `scripts/selftest.py`、`scripts/demo.sh`、本 README。
+  可选 `selftest` profile），以及 `scripts/selftest.py`、`scripts/batch_selftest.py`、
+  `scripts/logic_test.py`、`scripts/demo.sh`、本 README。
 
 ### 已验证（在本沙箱真实执行）
 
-- 见第 6 节：spawn 全流程含真实进程重启 78/78；256 KiB 客户端场景 68/68；
+- 见第 6 节：spawn 全流程含真实进程重启 79/79；交接批专项 56/56；
+  纯逻辑批测试 17/17（连跑 3 次）；256 KiB 客户端场景 79/79、
   重启后 manifest 核验 21/21；curl 演示脚本 RC=0 且摘要一致；篡改负例正确拒绝。
 
 ### 未完成 / 限制（如实说明）
@@ -274,6 +353,14 @@ bash scripts/demo.sh http://127.0.0.1:8000
   面向超大文件的流式落盘/边收边写尚未实现（本任务为模拟归档，自测文件为 KB~MB 级）。
 - 设计为单节点、单 uvicorn worker + 进程内串行锁；未做鉴权、多租户、
   卷删除/格式化、故障点清除与并发多写者；Compose 也按单副本交付。
+- 批归属是单节点语义：抢卷互斥依赖同一个 SQLite 库的写事务，多节点/多库
+  部署未实现；批号没有创建、列举、删除等管理接口（仅随上传与卷查询体现），
+  也未做“一个批跨多归档整卷交接完成”的批级封卷/校验。
+- 首写中断的归属以 SQLite 中的卷归属为准（领取事务先提交、再写磁带），
+  因此这次实测的“字节已落、分片未登记”场景归属正确；但归属不写在磁带
+  文件里，若数据目录中 SQLite 库丢失而磁带文件仍在，卷会回到无归属状态，
+  需要人工核对恢复。<br>（本次实现的边界是：只要库与磁带文件都在，
+  卷上有字节即归属不丢；不覆盖库文件单独损坏/丢失的情况。）
 - 故障模型是“单卷单个绝对偏移、触发后永久只读”的确定性模拟；
   未模拟磁带头寻道、坏块随机化、磁带弹出/换带硬件语义等。
 - 还原临时文件在响应结束后删除；若进程在下载中途崩溃会残留 `data/tmp/restore_*.bin`，

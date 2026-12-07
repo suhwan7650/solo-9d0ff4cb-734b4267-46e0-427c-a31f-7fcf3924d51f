@@ -5,9 +5,16 @@
    - 已完成 → 直接返回原记录（幂等重试，不再写盘）；
    - 暂停中 → 校验并复用连续的已验完整片段，只写剩余分片（续写）。
 2. 同号但内容不同（大小或 SHA-256 不一致）→ 409 拒绝。
-3. 每个逻辑 chunk 固定大小（沿用归档首次上传时的 chunk_size，重启改配置也安全），
+3. 交接批（batch_no）：
+   - 新归档上传时填了批号就用该批；未填批号的新档归默认批
+     （ARCHIVE_DEFAULT_BATCH，缺省 DEFAULT）；旧归档（升级前已有记录的）
+     同样归默认批。
+   - 续写一律沿用归档记录的原批；显式传入不同批号 → 409 拒绝。
+   - 选卷：本批有可写卷且放得下当前分片就优先用本批卷；放不下再领取
+     共用空带（领取后归本批，见 tape.pick_chunk_volume）。
+4. 每个逻辑 chunk 固定大小（沿用归档首次上传时的 chunk_size，重启改配置也安全），
    chunk 只落在一卷上；故障产生的 partial 残片不参与还原。
-4. 下载时按 seq 顺序从各卷读取完整片段，逐片校验并最终校验整份 SHA-256，
+5. 下载时按 seq 顺序从各卷读取完整片段，逐片校验并最终校验整份 SHA-256，
    全部正确才把临时还原文件作为响应正文返回。
 """
 
@@ -44,6 +51,7 @@ def archive_brief(row: Any) -> dict[str, Any]:
         "size_bytes": row["size_bytes"],
         "sha256": row["sha256"],
         "chunk_size": row["chunk_size"],
+        "batch_no": row["batch_no"],
         "status": row["status"],
         "verified_seq": row["verified_seq"],
         "total_chunks": total_chunks,
@@ -109,8 +117,35 @@ def _mark_completed(archive_no: str, total_chunks: int, reused: int) -> None:
         )
 
 
-def ingest_upload(archive_no: str, filename: str, data: bytes) -> dict[str, Any]:
-    """处理一次上传（首次上传或凭原号原文件的续写/重试）。"""
+def _resolve_new_batch(requested: str | None) -> str:
+    """新归档的批号：显式填写即采用，未填写归默认批。"""
+    return requested or settings.default_batch
+
+
+def _resolve_archive_batch(arc: Any, requested: str | None) -> str:
+    """续写/重试的批号：沿用原批；显式给了不同批号就拒绝。"""
+    original = arc["batch_no"]
+    if requested is not None and requested != original:
+        raise ConflictError(
+            "BATCH_MISMATCH",
+            f"归档号 {arc['archive_no']} 属于批 {original}，"
+            f"本次显式批号 {requested} 不一致；续写必须沿用原批。",
+        )
+    return original
+
+
+def ingest_upload(
+    archive_no: str,
+    filename: str,
+    data: bytes,
+    batch_no: str | None = None,
+) -> dict[str, Any]:
+    """处理一次上传（首次上传或凭原号原文件的续写/重试）。
+
+    ``batch_no`` 为请求里显式填写的批号；None 表示未填。
+    - 新归档：采用填写的批号，未填则归默认批；
+    - 已有归档：必须沿用原批，显式不同批号一律 409。
+    """
     with INGEST_LOCK:
         settings.ensure_dirs()
         digest = sha256_hex(data)
@@ -130,6 +165,7 @@ def ingest_upload(archive_no: str, filename: str, data: bytes) -> dict[str, Any]
                         f"（已有 size={arc['size_bytes']} sha256={arc['sha256'][:16]}…；"
                         f"本次 size={size} sha256={digest[:16]}…）。同号换内容必须拒绝。",
                     )
+                batch = _resolve_archive_batch(arc, batch_no)
                 if arc["status"] == "completed":
                     return {
                         "outcome": "idempotent_retry",
@@ -138,21 +174,27 @@ def ingest_upload(archive_no: str, filename: str, data: bytes) -> dict[str, Any]
                         "reused_segments": arc["verified_seq"],
                         "written_segments": 0,
                         "archive": archive_brief(arc),
-                        "message": "该归档号已完成，返回原记录；本次重试未重复写盘。",
+                        "message": (
+                            "该归档号已完成，返回原记录；本次重试未重复写盘。"
+                            f"沿用原批 {batch}。"
+                        ),
                     }
                 chunk_size = arc["chunk_size"]
                 continuation = True
             else:
+                batch = _resolve_new_batch(batch_no)
                 chunk_size = settings.chunk_size
                 ts = db.now_iso()
                 conn.execute(
                     """
                     INSERT INTO archives
                         (archive_no, filename, size_bytes, sha256, chunk_size,
-                         status, verified_seq, reused_segments, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 'paused', 0, 0, ?, ?)
+                         batch_no, status, verified_seq, reused_segments,
+                         created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 'paused', 0, 0, ?, ?)
                     """,
-                    (archive_no, filename, size, digest, chunk_size, ts, ts),
+                    (archive_no, filename, size, digest, chunk_size,
+                     batch, ts, ts),
                 )
                 continuation = False
 
@@ -213,11 +255,13 @@ def ingest_upload(archive_no: str, filename: str, data: bytes) -> dict[str, Any]
             start = seq * chunk_size
             chunk = data[start : start + chunk_size]
 
-            volume = tape.pick_writable_volume(len(chunk))
+            volume = tape.pick_chunk_volume(batch, len(chunk), continuation=continuation)
             if volume is None:
-                break  # 无可写卷（故障卷只读 / 所有卷容量不足）→ 暂停
+                break  # 本批无合适卷、也无可领共用空带 → 暂停
 
-            result = tape.append_chunk(volume, chunk, continuation=continuation)
+            result = tape.append_chunk(
+                volume, chunk, continuation=continuation, batch_no=batch
+            )
             if result.faulted:
                 fault_events += 1
 

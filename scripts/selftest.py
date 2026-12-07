@@ -309,6 +309,8 @@ def run_phase_a(
               f"write_count={va['write_count']}")
     chk.check(va["continued_bytes"] == 0, "A 卷续写新增字节=0（首传阶段）",
               f"continued={va['continued_bytes']}")
+    chk.check(va["batch_no"] == "DEFAULT", "A 卷归默认批（未填批号）",
+              str(va["batch_no"]))
     chk.check(va["state"] == "failed" and va["read_only"] is True,
               "A 卷状态 failed 且只读", f"state={va['state']}")
     chk.check(va["fault_triggered"] is True and bool(va["fault_message"]),
@@ -489,8 +491,10 @@ def run_phase_b(
     if data_dir is not None:
         run_corruption_negative(base, chk, state, data_dir, C, vc["path"])
 
-    # manifest 供重启后核验
+    # manifest 供重启后核验（必须在篡改负例之后取快照，负例会继续往 C 卷写）
     if state.get("manifest"):
+        vols = volume_map(base)
+        va, vb, vc = vols[id_a], vols[id_b], vols[id_c]
         manifest = {
             "base_url": base,
             "archive_no": state["archive_no"],
